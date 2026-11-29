@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+roblox — Launcher de Roblox para Linux (Sober)
+Inicie com: ./roblox   ou   ./roblox --gui
+Uso direto:  ./roblox <link-ou-placeId>
+"""
+
+import os
+import sys
+import re
+import json
+import time
+import subprocess
+import urllib.parse
+import urllib.request
+from datetime import datetime
+
+# ---------- ANSI (mesmo estilo dos painéis pvn) ----------
+RESET = "\033[0m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+CLEAR = "\033[2J\033[H"
+HIDE = "\033[?25l"
+SHOW = "\033[?25h"
+
+def rgb(r, g, b): return f"\033[38;2;{r};{g};{b}m"
+CYAN = rgb(91, 140, 255)
+PURPLE = rgb(168, 91, 255)
+GREEN = rgb(0, 229, 160)
+RED = rgb(255, 91, 122)
+YELLOW = rgb(255, 200, 80)
+WHITE = rgb(232, 236, 255)
+MUTED = rgb(139, 149, 201)
+
+def gradient(text, c1=(91,140,255), c2=(168,91,255), c3=(0,229,160)):
+    out = ""
+    n = max(len(text) - 1, 1)
+    for i, ch in enumerate(text):
+        t = i / n
+        if t < 0.5:
+            k = t * 2
+            r = int(c1[0] + (c2[0]-c1[0])*k)
+            g = int(c1[1] + (c2[1]-c1[1])*k)
+            b = int(c1[2] + (c2[2]-c1[2])*k)
+        else:
+            k = (t - 0.5) * 2
+            r = int(c2[0] + (c3[0]-c2[0])*k)
+            g = int(c2[1] + (c3[1]-c2[1])*k)
+            b = int(c2[2] + (c3[2]-c2[2])*k)
+        out += f"\033[38;2;{r};{g};{b}m{ch}"
+    return out + RESET
+
+import re as _re
+def strip_ansi(s):
+    return _re.sub(r"\x1b\[[0-9;]*m", "", s)
+
+def hline(n, ch="─"): return ch * n
+
+# ---------- Config ----------
+CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".config", "openblox")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "state.json")
+
+ENGINES = {
+    "sober": {
+        "name": "Sober (Vinegar)",
+        "cmd": ["flatpak", "run", "org.vinegarhq.Sober"],
+    },
+    "quadra": {
+        "name": "Quadra",
+        "cmd": ["flatpak", "run", "org.quadrahq.Quadra", "--roblox"],
+    },
+}
+
+def load_state():
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {"recent": [], "engine": "sober", "close_launcher_after": True}
+
+def save_state(state):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    try:
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2, ensure_ascii=False)
+    except Exception:
+        pass
+
+# ---------- Parsing ----------
+PLACE_RE = _re.compile(r"/games/(\d+)")
+PLACEID_PARAM_RE = _re.compile(r"placeId=(\d+)", _re.IGNORECASE)
+
+def extract_place_id(text):
+    text = (text or "").strip()
+    if text.isdigit():
+        return text
+    m = PLACE_RE.search(text)
+    if m:
+        return m.group(1)
+    m = PLACEID_PARAM_RE.search(text)
+    if m:
+        return m.group(1)
+    # roblox://placeId=...
+    m = _re.search(r"placeId[:=](\d+)", text, _re.IGNORECASE)
+    if m:
+        return m.group(1)
+    return None
+
+def build_uri(raw):
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    # already a launch uri
+    if raw.lower().startswith("roblox://"):
+        return raw
+    # https share / private server links keep as-is if they contain code/type
+    if raw.lower().startswith("http"):
+        pid = extract_place_id(raw)
+        if pid and ("share" not in raw.lower()) and ("code=" not in raw.lower()):
+            return f"roblox://placeId={pid}"
+        return raw
+    pid = extract_place_id(raw)
+    if pid:
+        return f"roblox://placeId={pid}"
+    return raw
+
+def is_installed(engine):
+    try:
+        subprocess.run(["flatpak", "info", "org.vinegarhq.Sober" if engine == "sober" else "org.quadrahq.Quadra"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        return True
+    except Exception:
+        return False
+
+def launch(uri, engine="sober", wait=False):
+    eng = ENGINES.get(engine, ENGINES["sober"])
+    cmd = list(eng["cmd"])
+    if uri:
+        cmd.append(uri)
+    # log file
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    log = os.path.join(CONFIG_DIR, "launch.log")
+    try:
+        with open(log, "ab") as lf:
+            proc = subprocess.Popen(cmd, stdout=lf, stderr=lf, start_new_session=True)
+    except Exception as e:
+        return False, str(e)
+    if wait:
+        try:
+            proc.wait()
+        except KeyboardInterrupt:
+            pass
+    return True, ""
+
+def sober_installed():
+    try:
+        subprocess.run(["flatpak", "info", "org.vinegarhq.Sober"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        return True
+    except Exception:
+        return False
+
+def ensure_sober():
+    if sober_installed():
+        return True, "Sober já instalado"
+    try:
+        subprocess.run(["flatpak", "install", "--user", "-y", "flathub", "org.vinegarhq.Sober"],
+                       check=True)
+        return True, "Sober instalado"
+    except Exception as e:
+        return False, f"falha ao instalar Sober: {e}"
+
+def add_recent(state, raw, uri):
+    label = raw.strip()
+    pid = extract_place_id(raw) or extract_place_id(uri or "")
+    entry = {
+        "label": label if label else (uri or ""),
+        "uri": uri,
+        "place_id": pid,
+        "last_used": datetime.now().strftime("%Y-%m-%d %H:%M"),
+    }
+    # dedup by uri
+    recents = [r for r in state.get("recent", []) if r.get("uri") != uri]
+    recents.insert(0, entry)
+    state["recent"] = recents[:20]
+    save_state(state)
+
+# ---------- CLI ----------
+def cli_header():
+    print(CLEAR, end="")
+    w = 62
+    print(f"  {MUTED}╔{hline(w-2)}╗{RESET}")
+    title = "  O P E N B L O X   L A U N C H E R  "
+    pad = w - 2 - len(title)
+    print(f"  {MUTED}║{RESET}{gradient(title)}{' ' * pad}{MUTED}║{RESET}")
+    print(f"  {MUTED}╠{hline(w-2)}╣{RESET}")
+    sub = "  Lance jogos do Roblox no Linux via Sober"
+    print(f"  {MUTED}║{RESET} {DIM}{MUTED}{sub}{RESET}{' ' * (w-2-1-len(sub))}{MUTED}║{RESET}")
+    print(f"  {MUTED}╚{hline(w-2)}╝{RESET}")
+    print()
+
+def cli_menu():
+    ok, msg = ensure_sober()
+    if not ok:
+        print(msg)
+    state = load_state()
+    engine = state.get("engine", "sober")
+    while True:
+        cli_header()
+        print(f"  {BOLD}{CYAN}Engine:{RESET} {WHITE}{ENGINES.get(engine, ENGINES['sober'])['name']}{RESET}")
+        print()
+        print(f"  {MUTED}[1]{RESET} Abrir Roblox (home)")
+        print(f"  {MUTED}[2]{RESET} Lançar jogo por link/ID")
+        print(f"  {MUTED}[3]{RESET} Jogos recentes")
+        print(f"  {MUTED}[4]{RESET} Abrir interface gráfica (GUI)")
+        print(f"  {MUTED}[5]{RESET} Configurações")
+        print(f"  {MUTED}[6]{RESET} Sair")
+        print()
+        try:
+            choice = input(f"  {CYAN}Opção:{RESET} ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print(f"\n  {MUTED}Saindo...{RESET}")
+            return
+        if choice == "1":
+            ok, err = launch(None, engine)
+            if ok:
+                print(f"  {GREEN}Roblox iniciado.{RESET}")
+                add_recent(state, "Home", None)
+            else:
+                print(f"  {RED}Erro: {err}{RESET}")
+            time.sleep(1.2)
+        elif choice == "2":
+            raw = input(f"  {CYAN}Link ou Place ID:{RESET} ").strip()
+            if not raw:
+                continue
+            uri = build_uri(raw)
+            ok, err = launch(uri, engine)
+            if ok:
+                print(f"  {GREEN}Lançando: {uri}{RESET}")
+                add_recent(state, raw, uri)
+            else:
+                print(f"  {RED}Erro: {err}{RESET}")
+            time.sleep(1.2)
+        elif choice == "3":
+            recents = state.get("recent", [])
+            if not recents:
+                print(f"  {MUTED}Nenhum jogo recente.{RESET}")
+                time.sleep(1.2)
+                continue
+            print()
+            for i, r in enumerate(recents, 1):
+                print(f"  {MUTED}[{i}]{RESET} {WHITE}{r.get('label','?')}{RESET}  {DIM}{MUTED}{r.get('last_used','')}{RESET}")
+            print(f"  {MUTED}[0]{RESET} Voltar")
+            sel = input(f"  {CYAN}Escolha:{RESET} ").strip()
+            if sel.isdigit() and 1 <= int(sel) <= len(recents):
+                r = recents[int(sel)-1]
+                uri = r.get("uri")
+                ok, err = launch(uri, engine) if uri else launch(None, engine)
+                if ok:
+                    print(f"  {GREEN}Lançando...{RESET}")
+                    add_recent(state, r.get("label", ""), uri)
+                else:
+                    print(f"  {RED}Erro: {err}{RESET}")
+                time.sleep(1.2)
+        elif choice == "4":
+            # launch gui as subprocess
+            subprocess.Popen([sys.executable, os.path.abspath(__file__), "--gui"], start_new_session=True)
+            print(f"  {GREEN}GUI iniciada.{RESET}")
+            time.sleep(0.8)
+        elif choice == "5":
+            print()
+            print(f"  {BOLD}{CYAN}Configurações{RESET}")
+            print(f"  {MUTED}Engine atual:{RESET} {engine}")
+            print(f"  {MUTED}Opções:{RESET} sober / quadra")
+            new = input(f"  {CYAN}Novo engine (enter para manter):{RESET} ").strip().lower()
+            if new in ENGINES:
+                state["engine"] = new
+                engine = new
+                save_state(state)
+                print(f"  {GREEN}Salvo.{RESET}")
+            # clear recents
+            cr = input(f"  {MUTED}Limpar recentes? (s/N):{RESET} ").strip().lower()
+            if cr == "s":
+                state["recent"] = []
+                save_state(state)
+                print(f"  {GREEN}Recentes limpos.{RESET}")
+            time.sleep(1.2)
+        elif choice == "6":
+            print(f"  {MUTED}Até logo!{RESET}")
+            return
+        else:
+            print(f"  {RED}Opção inválida.{RESET}")
+            time.sleep(0.8)
+
+# ---------- GUI ----------
+def run_gui():
+    try:
+        import gi
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gtk, GLib, Gdk, Gio
+    except Exception as e:
+        print(f"GTK não disponível: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    css = b"""
+    window { background-color: #f2f2f2; }
+    .roblox-header {
+        background: linear-gradient(to bottom, #22c55e, #16a34a);
+        min-height: 56px;
+        padding: 8px 12px;
+    }
+    .roblox-title {
+        color: #ffffff;
+        font-size: 22px;
+        font-weight: bold;
+        letter-spacing: 1px;
+    }
+    .roblox-sub {
+        color: #ecfdf5;
+        font-size: 11px;
+    }
+    .roblox-body { padding: 16px; }
+    button {
+        background: #22c55e;
+        color: #ffffff;
+        border-radius: 4px;
+        border: none;
+        padding: 10px 24px;
+        font-weight: bold;
+        font-size: 14px;
+    }
+    button:hover { background: #16a34a; }
+    entry {
+        background: #ffffff;
+        border: 1px solid #bfbfbf;
+        border-radius: 4px;
+        padding: 8px;
+        color: #222222;
+        font-size: 13px;
+    }
+    .status { color: #444444; font-size: 11px; }
+    dropdown { background: #ffffff; border: 1px solid #bfbfbf; border-radius: 4px; }
+    """
+    provider = Gtk.CssProvider()
+    provider.load_from_data(css)
+    Gtk.StyleContext.add_provider_for_display(
+        Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    state = load_state()
+    engine = state.get("engine", "sober")
+
+    class App(Gtk.Application):
+        def __init__(self):
+            super().__init__(application_id="com.pvn.openblox", flags=Gio.ApplicationFlags.NON_UNIQUE)
+            self.win = None
+
+        def do_activate(self):
+            if self.win:
+                self.win.present()
+                return
+            self.win = Gtk.ApplicationWindow(application=self, title="OpenBlox")
+            self.win.set_default_size(460, 260)
+            try:
+                self.win.set_icon_name("openblox")
+            except Exception:
+                pass
+            try:
+                self.win.set_titlebar(None)
+            except Exception:
+                pass
+            self.win.connect("close-request", lambda w: Gtk.Application.quit(self) or False)
+
+            root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            self.win.set_child(root)
+
+            header = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            header.add_css_class("roblox-header")
+            header.set_halign(Gtk.Align.FILL)
+            title = Gtk.Label(label="OpenBlox")
+            title.add_css_class("roblox-title")
+            title.set_halign(Gtk.Align.CENTER)
+            header.append(title)
+            sub = Gtk.Label(label="Launcher para Linux")
+            sub.add_css_class("roblox-sub")
+            sub.set_halign(Gtk.Align.CENTER)
+            header.append(sub)
+            root.append(header)
+
+            body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            body.add_css_class("roblox-body")
+            body.set_margin_top(12)
+            root.append(body)
+
+            # Engine selector (compact)
+            eng_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self.engine_drop = Gtk.DropDown()
+            self.engine_list = Gtk.StringList.new([ENGINES[k]["name"] for k in ENGINES])
+            self.engine_drop.set_model(self.engine_list)
+            keys = list(ENGINES.keys())
+            if engine in keys:
+                self.engine_drop.set_selected(keys.index(engine))
+            self.engine_drop.set_hexpand(True)
+            eng_box.append(self.engine_drop)
+            body.append(eng_box)
+
+            # single play button
+            play_btn = Gtk.Button(label="JOGAR")
+            play_btn.set_halign(Gtk.Align.CENTER)
+            play_btn.connect("clicked", lambda b: self.on_launch())
+            body.append(play_btn)
+
+
+
+
+
+            # status removido a pedido do usuário
+
+            self.win.present()
+
+        def current_engine(self):
+            keys = list(ENGINES.keys())
+            idx = self.engine_drop.get_selected()
+            if 0 <= idx < len(keys):
+                return keys[idx]
+            return "sober"
+
+        def on_launch(self):
+            eng = self.current_engine()
+            ok, err = launch(None, eng)
+            if ok:
+                st = load_state()
+                st["engine"] = eng
+                save_state(st)
+            else:
+                pass
+
+
+
+
+    app = App()
+    app.run([])
+
+# ---------- main ----------
+def main():
+    # direct launch: roblox <arg>
+    args = sys.argv[1:]
+    if "--gui" in args:
+        run_gui()
+        return
+    if "--help" in args or "-h" in args:
+        print("Uso: roblox [--gui] [link-ou-placeId]")
+        print("  --gui   Abre a interface gráfica")
+        print("  <arg>   Lança diretamente o jogo informado")
+        return
+    # positional arg
+    positional = [a for a in args if not a.startswith("-")]
+    if positional:
+        raw = " ".join(positional)
+        ok, msg = ensure_sober()
+        if not ok:
+            print(msg)
+        state = load_state()
+        engine = state.get("engine", "sober")
+        uri = build_uri(raw)
+        ok, err = launch(uri, engine)
+        if ok:
+            print(f"{GREEN}Lançando: {uri}{RESET}")
+            add_recent(state, raw, uri)
+        else:
+            print(f"{RED}Erro: {err}{RESET}", file=sys.stderr)
+            sys.exit(1)
+        return
+    # default: CLI menu
+    cli_menu()
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.stdout.write(SHOW)
+        print(f"\n  {MUTED}Cancelado.{RESET}")
